@@ -7,6 +7,7 @@ import shutil
 import stat
 import threading
 from pathlib import Path
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.config import get_available_bytes, get_available_percent
@@ -59,6 +60,119 @@ def clear_stale_segment_locks() -> None:
     os.close(root)
 
 
+def low_internal_space() -> bool:
+  # Keep upstream thresholds for removable storage and other devices.
+  min_bytes, min_percent = (8 * 1024**3, 20) if HARDWARE.get_device_type() == "tici" else (MIN_BYTES, MIN_PERCENT)
+  return (get_available_bytes(default=min_bytes + 1) < min_bytes or
+          get_available_percent(default=min_percent + 1) < min_percent)
+
+
+# One TICI segment normally covers one minute. Preserve log pairs in place:
+# copying an rlog just to delete its videos adds unnecessary flash writes.
+VIDEO_FILES = {"fcamera.hevc", "ecamera.hevc", "dcamera.hevc", "qcamera.ts"}
+LOG_FILES = {"rlog.zst", "qlog.zst"}
+VIDEO_COUNT = 60
+LOW_VIDEO_COUNT = 45
+ARCHIVE_BYTES = 5 * 1024**3
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def segment_files(fd: int) -> dict | None:
+  names = set(os.listdir(fd))
+  if not names or not names <= VIDEO_FILES | LOG_FILES:
+    return None  # includes every .lock and any unknown file
+  files = {}
+  for name in names:
+    s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+      return None
+    files[name] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_blocks * 512)
+  return files
+
+
+def tici_candidates(root: int, low: bool) -> list:
+  # Order by route counter and numeric segment, never by the device wall clock.
+  names = [n for n in os.listdir(root) if re.fullmatch(r"[0-9a-f]{8}--[0-9a-f]{10}--(?:0|[1-9][0-9]*)", n)]
+  names.sort(key=lambda n: (n.rpartition("--")[0], int(n.rpartition("--")[2])))
+  newest = set(names[-3:])
+  protected = set()
+  videos, logs = [], []
+  log_bytes = 0
+  for name in reversed(names):
+    route, _, part = name.rpartition("--")
+    try:
+      fd = os.open(name, DIR_FLAGS, dir_fd=root)
+      try:
+        # The uploader caches missing attributes. Read bookmarks fresh, even
+        # on locked segments, before considering their two predecessors.
+        marked = PRESERVE_ATTR_NAME in os.listxattr(fd)
+        files = None if marked or name in protected else segment_files(fd)
+      finally:
+        os.close(fd)
+    except OSError:
+      marked = True  # Cannot safely rule out a bookmark.
+    if marked:
+      protected.update(f"{route}--{i}" for i in range(max(0, int(part) - 2), int(part) + 1))
+      continue
+    if files is None:
+      continue
+    if files.keys() & VIDEO_FILES:
+      videos.append((name, files, True))
+    else:
+      logs.append((name, files, False))
+      log_bytes += sum(info[3] for info in files.values())
+
+  # Prefer video thinning, then expire the oldest log-only segments. Under
+  # pressure allow a shorter video window before sacrificing archived logs.
+  keep = LOW_VIDEO_COUNT if low else VIDEO_COUNT
+  choices = list(reversed(videos[keep:]))
+  if low or log_bytes > ARCHIVE_BYTES:
+    choices.extend(reversed(logs))
+  if low:
+    choices.extend(reversed(videos[:keep]))
+  return [c for c in choices if c[0] not in newest]
+
+
+def tici_retention_step() -> tuple[bool, str | None]:
+  low = low_internal_space()
+  path = os.path.normpath(Paths.log_root())
+  try:
+    root = os.open(path, DIR_FLAGS)
+  except FileNotFoundError:
+    return low, None
+  except OSError:
+    cloudlog.exception("cannot open log root")
+    return low, None
+  try:
+    for name, files, video_only in tici_candidates(root, low):
+      try:
+        fd = os.open(name, DIR_FLAGS, dir_fd=root)
+        try:
+          if PRESERVE_ATTR_NAME in os.listxattr(fd) or segment_files(fd) != files:
+            continue
+          targets = VIDEO_FILES if video_only else LOG_FILES
+          for f in sorted(files.keys() & targets):
+            os.unlink(f, dir_fd=fd)
+          if not files.keys() - targets:
+            os.rmdir(name, dir_fd=root)  # never recurse into a segment
+        finally:
+          os.close(fd)
+        cloudlog.info(f"pruned {'video' if video_only else 'archived logs'} from {name}")
+        return True, os.path.join(path, name)
+      except OSError:
+        cloudlog.exception("skipping changed or inaccessible segment")
+    return low, None
+  except OSError:
+    cloudlog.exception("cannot list log root")
+    return low, None
+  finally:
+    os.close(root)
+
+
+def use_tici_retention() -> bool:
+  return HARDWARE.get_device_type() == "tici" and not Path(Paths.log_root_external()).is_mount()
+
+
 def locked(path: str) -> bool:
   try:
     names = os.listdir(path)
@@ -98,10 +212,9 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
 
 
 def deleter_step() -> tuple[bool, str | None]:
-  out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
-  out_of_percent = get_available_percent(default=MIN_PERCENT + 1) < MIN_PERCENT
-  out_of_space = out_of_percent or out_of_bytes
-  if not out_of_space:
+  if use_tici_retention():
+    return tici_retention_step()
+  if not low_internal_space():
     return False, None
 
   dirs = listdir_by_creation(Paths.log_root())
@@ -125,10 +238,11 @@ def deleter_step() -> tuple[bool, str | None]:
 
 def deleter_thread(exit_event: threading.Event):
   while not exit_event.is_set():
-    out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
-    out_of_percent = get_available_percent(default=MIN_PERCENT + 1) < MIN_PERCENT
-
-    if out_of_percent or out_of_bytes:
+    if use_tici_retention():
+      _, changed = tici_retention_step()
+      exit_event.wait(1 if changed else 30)
+      continue
+    if low_internal_space():
       dirs = listdir_by_creation(Paths.log_root())
       preserved_dirs = get_preserved_segments(dirs)
 
