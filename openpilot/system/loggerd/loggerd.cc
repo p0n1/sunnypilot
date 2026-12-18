@@ -1,3 +1,5 @@
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/xattr.h>
 
 #include <map>
@@ -351,6 +353,17 @@ int main(int argc, char** argv) {
     //assert(ret == 0);
   }
 
+  // Keep stale-lock recovery out until all segment writers have been destroyed.
+  unique_fd log_root;
+  if (Hardware::get_device_type() == cereal::InitData::DeviceType::TICI) {
+    const auto root = Path::log_root();
+    if (!util::create_directories(root, 0775)) return 1;
+    log_root = unique_fd(HANDLE_EINTR(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)));
+    if (log_root < 0 || HANDLE_EINTR(flock(log_root, LOCK_SH)) < 0) {
+      LOGE("cannot lock log root");
+      return 1;
+    }
+  }
   loggerd_thread();
 
   return 0;

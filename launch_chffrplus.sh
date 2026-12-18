@@ -4,6 +4,45 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 
 source "$DIR/launch_env.sh"
 
+# TICI uses a separately provisioned C3 OS. Never install a pending overlay on it.
+tici=0
+if [ -f /AGNOS ]; then
+  model="$(tr -d '\0' </sys/firmware/devicetree/base/model)" || exit 1
+  case "$model" in
+    "comma tici")
+      tici=1
+      export AGNOS_VERSION="20.8.3"
+      cd "$DIR" || exit 1
+      [[ -f SConstruct && "$(< /VERSION)" == "$AGNOS_VERSION" &&
+         "$(< /sys/devices/platform/vendor/vendor:gpio-som-id/som_id)" == 8 ]] ||
+        { echo "TICI requires C3 AGNOS $AGNOS_VERSION, SOM 8 and a source build" >&2; exit 1; }
+
+      # GPIO setup can finish before the service has programmed the sensor.
+      function monitor_ready {
+        local pin=/sys/class/gpio/gpio1264
+        [[ -r "$pin/edge" && "$(< "$pin/edge")" == falling && "$(< "$pin/direction")" == in &&
+           "$(< "$pin/active_low")" == 0 && "$(< "$pin/value")" == 1 ]] &&
+          systemctl is-active --quiet power_drop_monitor.service
+      }
+      function monitor_pid {
+        systemctl show --property=MainPID --value power_drop_monitor.service
+      }
+      for _ in {1..50}; do
+        monitor_ready && break
+        sleep 0.2
+      done
+      power_pid=$(monitor_pid) || exit 1
+      sleep 0.5
+      if ! monitor_ready || [[ ! "$power_pid" =~ ^[1-9][0-9]*$ || "$(monitor_pid)" != "$power_pid" ]]; then
+        echo "TICI power monitor unavailable or restarting" >&2
+        exit 1
+      fi
+      ;;
+    "comma tizi"|"comma mici") ;;
+    *) echo "Unknown AGNOS board" >&2; exit 1 ;;
+  esac
+fi
+
 function agnos_init {
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
@@ -38,7 +77,7 @@ function launch {
   # 2. The FINALIZED consistent file has to exist, indicating there's an update
   #    that completed successfully and synced to disk.
 
-  if [ -f "${DIR}/.overlay_init" ]; then
+  if [ "$tici" = 0 ] && [ -f "${DIR}/.overlay_init" ]; then
     find "${DIR}/.git" -newer "${DIR}/.overlay_init" | grep -q '.' 2> /dev/null
     if [ $? -eq 0 ]; then
       echo "${DIR} has been modified, skipping overlay update installation"
@@ -78,7 +117,7 @@ function launch {
   ln -sfn tinygrad_repo/tinygrad tinygrad
 
   # hardware specific init
-  if [ -f /AGNOS ]; then
+  if [ "$tici" = 0 ] && [ -f /AGNOS ]; then
     agnos_init
   fi
 
@@ -86,9 +125,15 @@ function launch {
   tmux capture-pane -pq -S-1000 > /tmp/launch_log
 
   # start manager
-  cd openpilot/system/manager
-  if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py
+  cd openpilot/system/manager || exit 1
+  # Quickboot creates the marker even for local builds. Always check sources on TICI.
+  if [ "$tici" = 1 ] || [ ! -f "$DIR/prebuilt" ]; then
+    ./build.py || { [ "$tici" = 0 ] || exit 1; }
+  fi
+  # Building can take minutes. Check again just before starting the manager.
+  if [ "$tici" = 1 ] && { ! monitor_ready || [[ "$(monitor_pid)" != "$power_pid" ]]; }; then
+    echo "TICI power monitor unavailable after build" >&2
+    exit 1
   fi
   ./manager.py
 

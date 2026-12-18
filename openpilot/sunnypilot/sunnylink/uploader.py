@@ -15,6 +15,7 @@ from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.common.utils import get_upload_stream
 from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 from openpilot.system.loggerd.xattr_cache import getxattr, setxattr
 from openpilot.common.swaglog import cloudlog
@@ -244,7 +245,8 @@ def main(exit_event: threading.Event | None = None) -> None:
   except Exception:
     cloudlog.exception("failed to set core affinity")
 
-  clear_locks(Paths.log_root())
+  if HARDWARE.get_device_type() != "tici":
+    clear_locks(Paths.log_root())
 
   params = Params()
   dongle_id = params.get("SunnylinkDongleId")

@@ -119,6 +119,9 @@ def manager_cleanup() -> None:
 def manager_thread() -> None:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
+  if HARDWARE.get_device_type() == "tici":
+    from openpilot.system.loggerd.deleter import clear_stale_segment_locks
+    clear_stale_segment_locks()
   cloudlog.info({"environ": os.environ})
 
   params = Params()

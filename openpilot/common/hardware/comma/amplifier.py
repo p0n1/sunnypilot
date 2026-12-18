@@ -8,7 +8,7 @@ from openpilot.common.i2c import SMBus
 
 AmpConfig = namedtuple('AmpConfig', ['name', 'value', 'register', 'offset', 'mask'])
 
-CONFIG = [
+BASE_CONFIG = [
   AmpConfig("MCLK prescaler", 0b01, 0x10, 4, 0b00110000),
   AmpConfig("PM: enable speakers", 0b11, 0x4D, 4, 0b00110000),
   AmpConfig("PM: enable DACs", 0b11, 0x4D, 0, 0b00000011),
@@ -44,7 +44,25 @@ CONFIG = [
   AmpConfig("Enhanced volume smoothing disabled", 0b0, 0x49, 7, 0b10000000),
   AmpConfig("Volume adjustment smoothing disabled", 0b0, 0x49, 6, 0b01000000),
   AmpConfig("Zero-crossing detection disabled", 0b0, 0x49, 5, 0b00100000),
+]
 
+# Single right speaker. Each EQ band holds K, k1, k2, c1 and c2, high byte first.
+TICI_EQ = bytes.fromhex("""
+  274f c0ff 3bf9 0b3c 1656
+  1009 c6bf 2952 1c97 30df
+  0f75 cbe5 0ed2 2528 3e42
+  091f 3d4c ce11 1266 2807
+  0a9e 3f20 e573 0a8b 3a3b
+""")
+TICI_CONFIG = [
+  AmpConfig("Right speaker output from right DAC", 0b1, 0x2C, 0, 0xFF),
+  AmpConfig("Right Speaker Mixer Gain", 0b00, 0x2D, 2, 0b00001100),
+  AmpConfig("Right speaker output volume", 0x1c, 0x3E, 0, 0b00011111),
+  AmpConfig("DAI2 EQ enable", 0b1, 0x49, 1, 0b00000010),
+  *(AmpConfig("DAI2 EQ", value, reg, 0, 0xFF) for reg, value in enumerate(TICI_EQ, 0x84)),
+]
+
+TIZI_CONFIG = [
   AmpConfig("Left speaker output from left DAC", 0b1, 0x2B, 0, 0b11111111),
   AmpConfig("Right speaker output from right DAC", 0b1, 0x2C, 0, 0b11111111),
   AmpConfig("Left Speaker Mixer Gain", 0b00, 0x2D, 0, 0b00000011),
@@ -110,9 +128,11 @@ class Amplifier:
     return self.set_configs([self._get_shutdown_config(amp_disabled), ])
 
   def initialize_configuration(self) -> bool:
+    from openpilot.common.hardware import HARDWARE
     cfgs = [
       self._get_shutdown_config(True),
-      *CONFIG,
+      *BASE_CONFIG,
+      *(TICI_CONFIG if HARDWARE.get_device_type() == "tici" else TIZI_CONFIG),
       self._get_shutdown_config(False),
     ]
     return self.set_configs(cfgs)
