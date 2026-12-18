@@ -59,8 +59,19 @@ def clear_stale_segment_locks() -> None:
     os.close(root)
 
 
+def locked(path: str) -> bool:
+  try:
+    names = os.listdir(path)
+    return os.path.islink(path) or not names or any(name.endswith(".lock") for name in names)
+  except OSError:
+    return True
+
+
 def has_preserve_xattr(d: str) -> bool:
-  return getxattr(os.path.join(Paths.log_root(), d), PRESERVE_ATTR_NAME) == PRESERVE_ATTR_VALUE
+  try:
+    return getxattr(os.path.join(Paths.log_root(), d), PRESERVE_ATTR_NAME) == PRESERVE_ATTR_VALUE
+  except OSError:
+    return False
 
 
 def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
@@ -100,7 +111,7 @@ def deleter_step() -> tuple[bool, str | None]:
   for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
     delete_path = os.path.join(Paths.log_root(), delete_dir)
 
-    if any(name.endswith(".lock") for name in os.listdir(delete_path)):
+    if locked(delete_path):
       continue
 
     try:
@@ -125,7 +136,7 @@ def deleter_thread(exit_event: threading.Event):
       for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
         delete_path = os.path.join(Paths.log_root(), delete_dir)
 
-        if any(name.endswith(".lock") for name in os.listdir(delete_path)):
+        if locked(delete_path):
           continue
 
         if Path(Paths.log_root_external()).is_mount():
@@ -138,6 +149,8 @@ def deleter_thread(exit_event: threading.Event):
             # remove the earliest external directory we can
             for delete_dir_external in sorted(dirs_external):
               delete_path_external = os.path.join(Paths.log_root_external(), delete_dir_external)
+              if locked(delete_path_external):
+                continue
               try:
                 cloudlog.warning(f"deleting {delete_path_external}")
                 shutil.rmtree(delete_path_external)
