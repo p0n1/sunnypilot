@@ -76,6 +76,43 @@ def check_panda_support(panda_serials: list[str]) -> list[str]:
   return []
 
 
+def check_tici_panda() -> str:
+  # Panda() writes session settings. Use only SPI queries before passing the UID to native pandad.
+  class Reader(Panda):
+    def __init__(self, handle):
+      self._handle = handle
+      self.health_version, self.can_version = self.get_packets_versions()
+
+  if Panda.usb_list() or "BOARDD_SKIP_FW_CHECK" in os.environ:
+    raise RuntimeError("Expected only internal SPI with firmware checks enabled")
+  _, handle, serial, bootstub = Panda.spi_connect(None)
+  if handle is None:
+    raise RuntimeError("Missing TICI SPI Panda")
+  try:
+    if bootstub or not serial or len(serial) != 24:
+      raise RuntimeError("Expected Panda application")
+    p = Reader(handle)
+    if p.get_uid() != serial or p.get_type() != Panda.HW_TYPE_TRES or not p.is_internal():
+      raise RuntimeError("Unexpected TICI Panda")
+    if (p.health_version, p.can_version) != (Panda.HEALTH_PACKET_VERSION, Panda.CAN_PACKET_VERSION):
+      raise RuntimeError("Panda packet version mismatch")
+    signature = get_expected_signature()
+    if len(signature) != 128 or p.get_signature() != signature:
+      raise RuntimeError("Panda firmware mismatch, migrate separately")
+    health = p.health()
+    if health["heartbeat_lost"]:
+      params = Params()
+      if not params.get_bool("PandaHeartbeatLost"):
+        params.put_bool("PandaHeartbeatLost", True, block=True)
+      cloudlog.event("heartbeat lost", deviceState=health)
+    if any(health[k] for k in ("faults", "fault_status", "heartbeat_lost", "heartbeat_disabled", "controls_allowed",
+                               "controls_allowed_lateral", "controls_allowed_longitudinal")):
+      raise RuntimeError("Panda is not ready")
+    return serial
+  finally:
+    handle.close()
+
+
 def main() -> None:
   # signal pandad to close the relay and exit
   def signal_handler(signum, frame):
@@ -89,9 +126,10 @@ def main() -> None:
   do_exit = False
   signal.signal(signal.SIGINT, signal_handler)
 
-  # check health for lost heartbeat
+  tici = HARDWARE.get_device_type() == "tici"
+  # TICI checks heartbeat via SPI below.
   try:
-    for s in Panda.list():
+    for s in ([] if tici else Panda.list()):
       with Panda(s) as p:
         health = p.health()
         if p.is_internal() and health["heartbeat_lost"]:
@@ -102,6 +140,20 @@ def main() -> None:
 
   count = 0
   while not do_exit:
+    if tici:
+      # The shared MCU must never be automatically reset, flashed or recovered here.
+      try:
+        serial = check_tici_panda()
+        if do_exit:
+          break
+        os.environ["MANAGER_DAEMON"] = "pandad"
+        process = subprocess.Popen(["./pandad", serial], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
+        process.wait()
+      except Exception:
+        cloudlog.exception("pandad.tici")
+      time.sleep(1)
+      continue
+
     try:
       cloudlog.event("pandad.flash_and_connect", count=count)
       if (count % 2) == 0:
