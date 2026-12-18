@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+import fcntl
 import os
+import re
 import time
 import shutil
+import stat
 import threading
 from pathlib import Path
 from openpilot.common.hardware.hw import Paths
@@ -18,6 +21,42 @@ DELETE_LAST = ['boot', 'crash']
 PRESERVE_ATTR_NAME = 'user.preserve'
 PRESERVE_ATTR_VALUE = b'1'
 PRESERVE_COUNT = 5
+
+
+def clear_stale_segment_locks() -> None:
+  # Called before starting any writers. A surviving TICI loggerd holds a shared
+  # lock on this directory, even when paused or the system clock changes.
+  known = {"rlog.lock", "fcamera.hevc.lock", "ecamera.hevc.lock", "dcamera.hevc.lock", "qcamera.ts.lock"}
+  flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+  try:
+    root = os.open(os.path.normpath(Paths.log_root()), flags)
+  except FileNotFoundError:
+    return
+  except OSError:
+    cloudlog.exception("cannot open log root")
+    return
+  try:
+    fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for name in os.listdir(root):
+      if not re.fullmatch(r"[0-9a-f]{8}--[0-9a-f]{10}--[0-9]+", name):
+        continue
+      try:
+        segment = os.open(name, flags, dir_fd=root)
+        try:
+          for lock in known.intersection(os.listdir(segment)):
+            info = os.stat(lock, dir_fd=segment, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+              os.unlink(lock, dir_fd=segment)
+        finally:
+          os.close(segment)
+      except OSError:
+        cloudlog.exception("skipping unreadable log segment")
+  except BlockingIOError:
+    cloudlog.warning("logger still running, keeping segment locks")
+  except OSError:
+    cloudlog.exception("skipping stale lock cleanup")
+  finally:
+    os.close(root)
 
 
 def has_preserve_xattr(d: str) -> bool:
